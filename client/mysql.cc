@@ -3089,84 +3089,149 @@ static char **new_mysql_completion(const char *text, int, int)
     return (char**) 0;
 }
 
-static char *new_command_generator(const char *text,int state)
+static const COMMANDS *get_sql_completion_commands()
 {
-  static int textlen;
+  const COMMANDS *cmd = commands;
+
+  while (cmd->func)
+    cmd++;
+
+  return cmd;
+}
+
+static bool matches_sql_completion(const char *text,uint textlen,const char *candidate)
+{
+  return strlen(candidate) >= textlen && !my_charset_latin1.strnncoll((uchar *) text, textlen,(uchar *) candidate, textlen);
+}
+
+static bool is_sql_completion_entry(const char *str)
+{
+  const COMMANDS *cmd = get_sql_completion_commands();
+
+  for (; cmd->name; cmd++)
+  {
+    if (cmd->name == str)
+      return true;
+  }
+
+  return false;
+}
+
+static char *new_command_generator(const char *text, int state)
+{
+  static uint textlen;
   char *ptr;
+  static const COMMANDS *sql_cmd;
+  static bool hash_initialized;
   static Bucket *b;
   static entry *e;
   static uint i;
 
   if (!state)
+  {
     textlen=(uint) strlen(text);
+    sql_cmd=textlen ? get_sql_completion_commands() : 0;
+    hash_initialized = false;
+    b = 0;
+    e = 0;
+    i = 0;
+  }
 
-  if (textlen>0)
-  {						/* lookup in the hash */
-    if (!state)
+  if (textlen > 0)
+  {
+    /*
+      First, complete SQL commands and keywords.
+      Matching is case-insensitive.
+    */
+    while (sql_cmd && sql_cmd->name)
+    {
+      const char *candidate = sql_cmd->name;
+      sql_cmd++;
+
+      if (matches_sql_completion(text, textlen, candidate))
+        return strdup(candidate);
+    }
+
+    /*
+      Then, complete database objects and client commands
+      using the existing case-sensitive hash.
+    */
+    if (!hash_initialized)
     {
       uint len;
 
-      b = find_all_matches(&ht,text,(uint) strlen(text),&len);
-      if (!b)
-	return NullS;
-      e = b->pData;
+      b = find_all_matches(&ht, text, textlen, &len);
+      e = b ? b->pData : 0;
+      hash_initialized = true;
     }
 
-    if (e)
+    while (e)
     {
-      ptr= strdup(e->str);
+      entry *current = e;
       e = e->pNext;
-      return ptr;
+
+      /*
+        SQL commands have already been handled above.
+        Do not return them twice.
+      */
+      if (!is_sql_completion_entry(current->str))
+        return strdup(current->str);
     }
   }
   else
-  { /* traverse the entire hash, ugly but works */
-
-    if (!state)
+  {
+    /*
+      There is no need for case-insensitive matching here.
+    */
+    if (!hash_initialized)
     {
-      /* find the first used bucket */
-      for (i=0 ; i < ht.nTableSize ; i++)
+      hash_initialized = true;
+
+      for (i = 0; i < ht.nTableSize; i++)
       {
-	if (ht.arBuckets[i])
-	{
-	  b = ht.arBuckets[i];
-	  e = b->pData;
-	  break;
-	}
+        if (ht.arBuckets[i])
+        {
+          b = ht.arBuckets[i];
+          e = b->pData;
+          break;
+        }
       }
     }
-    ptr= NullS;
+
+    ptr = NullS;
+
     while (e && !ptr)
-    {					/* find valid entry in bucket */
+    {
       if ((uint) strlen(e->str) == b->nKeyLength)
-	ptr = strdup(e->str);
-      /* find the next used entry */
+        ptr = strdup(e->str);
+
       e = e->pNext;
       if (!e)
-      { /* find the next used bucket */
-	b = b->pNext;
-	if (!b)
-	{
-	  for (i++ ; i<ht.nTableSize; i++)
-	  {
-	    if (ht.arBuckets[i])
-	    {
-	      b = ht.arBuckets[i];
-	      e = b->pData;
-	      break;
-	    }
-	  }
-	}
-	else
-	  e = b->pData;
+      {
+        b = b->pNext;
+
+        if (!b)
+        {
+          for (i++; i < ht.nTableSize; i++)
+          {
+            if (ht.arBuckets[i])
+            {
+              b = ht.arBuckets[i];
+              e = b->pData;
+              break;
+            }
+          }
+        }
+        else
+          e = b->pData;
       }
     }
+
     if (ptr)
       return ptr;
   }
   return NullS;
 }
-
 
 /* Build up the completion hash */
 
